@@ -417,26 +417,23 @@ def checksum_payload(payload: dict) -> str:
 
 
 def log_wyze_record(record, checksum: str) -> None:
-    """Log details of a Wyze record that would be uploaded."""
-    weight_lbs = _float(record.weight)
-    weight_kg = weight_lbs * LBS_TO_KG if weight_lbs is not None else None
+    """Log that a Wyze record would be uploaded.
+
+    Only the timestamp and which body fields are present are logged, never
+    their values: GitHub Actions logs on a public repo can be read by anyone.
+    """
+    present = [
+        name
+        for name in (
+            "weight", "body_fat", "body_water", "bmi", "muscle",
+            "bone_mineral", "body_vfr", "bmr", "metabolic_age", "body_type",
+        )
+        if getattr(record, name, None) is not None
+    ]
     log.info(
-        "[DRY-RUN] Wyze record details: "
-        "ts=%s  weight=%.1f lbs (%.3f kg)  body_fat=%s%%  body_water=%s%%  "
-        "bmi=%s  muscle=%s  bone_mineral=%s  body_vfr=%s  bmr=%s  "
-        "metabolic_age=%s  body_type=%s",
+        "[DRY-RUN] Wyze record: ts=%s  fields=%s",
         record.measure_ts,
-        weight_lbs or 0,
-        weight_kg or 0,
-        getattr(record, "body_fat", None),
-        getattr(record, "body_water", None),
-        getattr(record, "bmi", None),
-        getattr(record, "muscle", None),
-        getattr(record, "bone_mineral", None),
-        getattr(record, "body_vfr", None),
-        getattr(record, "bmr", None),
-        getattr(record, "metabolic_age", None),
-        getattr(record, "body_type", None),
+        ",".join(present) or "none",
     )
     log.info("[DRY-RUN] Upload payload checksum: sha256=%s", checksum)
 
@@ -502,28 +499,28 @@ def sync_once(
         for device in devices:
             log.warning(
                 "Device rejected by scale filter: type=%s product_model=%s "
-                "product_type=%s mac=%s nickname=%s",
+                "product_type=%s",
                 getattr(device, "type", None),
                 getattr(device, "product_model", None),
                 getattr(device, "product_type", None),
-                getattr(device, "mac", None),
-                getattr(device, "nickname", None),
             )
         log.warning("No Wyze Scale devices found on this account.")
         return 0
 
-    for device in scale_devices:
-        log.info("Processing scale: %s (%s)", device.nickname or device.mac, device.mac)
+    for index, device in enumerate(scale_devices, start=1):
+        # The nickname and MAC address identify your device, so keep them out
+        # of the (public) Actions logs.
+        log.info("Processing scale %d of %d.", index, len(scale_devices))
         records = []
 
         try:
             scale = client.scales.info(device_mac=device.mac)
         except WyzeApiError as exc:
-            log.error("Failed to fetch scale info for %s: %s", device.mac, exc)
+            log.error("Failed to fetch scale info for scale %d: %s", index, exc)
             scale = None
 
         if scale is None:
-            log.warning("Wyze returned no scale info for %s; trying get_records fallback.", device.mac)
+            log.warning("Wyze returned no scale info for scale %d; trying get_records fallback.", index)
         else:
             records = scale.latest_records or []
 
@@ -598,11 +595,8 @@ def sync_once(
                 mark_synced(checksum)
                 synced.add(checksum)
                 uploaded += 1
-                log.info(
-                    "Uploaded: ts=%s  weight=%.1f lbs",
-                    record.measure_ts,
-                    _float(record.weight) if record.weight else 0,
-                )
+                # No weight in the log: Actions logs on a public repo are public.
+                log.info("Uploaded: ts=%s", record.measure_ts)
             except Exception as exc:
                 if _is_garmin_rate_limit(exc):
                     _write_garmin_backoff()
