@@ -26,6 +26,8 @@ jobs:
     name: Sync scale data
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout
@@ -37,15 +39,35 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      # Restore persisted state (cached OAuth tokens, synced checksums,
-      # rate-limit backoff file) from the most recent previous run.
+      # Restore persisted state (synced checksums, rate-limit backoff files
+      # and, when STATE_KEY is set, the Garmin OAuth tokens) from the most
+      # recent previous run. This repo is public, and a workflow started by a
+      # pull request from a fork can read caches made on main, so the state is
+      # stored encrypted (see "Save sync state"). The "v2" prefix skips the old
+      # unencrypted caches, which GitHub removes after 7 days unused.
       - name: Restore sync state
         uses: actions/cache/restore@v4
         with:
-          path: data/
-          key: scalesync-state-${{ github.run_id }}
+          path: state/
+          key: scalesync-state-v2-${{ github.run_id }}
           restore-keys: |
-            scalesync-state-
+            scalesync-state-v2-
+
+      - name: Unpack sync state
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: |
+          mkdir -p data
+          if [[ -f state/state.tar.gz.enc ]]; then
+            if [[ -z "$STATE_KEY" ]]; then
+              echo "::warning::Encrypted state found but STATE_KEY is not set; starting fresh."
+            else
+              openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:STATE_KEY \
+                -in state/state.tar.gz.enc | tar -xz
+            fi
+          elif [[ -f state/state.tar.gz ]]; then
+            tar -xzf state/state.tar.gz
+          fi
 
       - name: Install dependencies
         run: pip install -r requirements.txt
@@ -174,14 +196,30 @@ jobs:
           print("No records found after 30 minutes of retries.")
           EOF
 
-      # Save state unconditionally so the Garmin rate-limit backoff file
-      # and cached OAuth tokens persist even when the job fails.
+      # Pack state unconditionally so the Garmin rate-limit backoff file
+      # and cached OAuth tokens persist even when the job fails. With
+      # STATE_KEY set, everything is encrypted. Without it, the Garmin tokens
+      # are left out so they never sit in the cache in plain text.
+      - name: Pack sync state
+        if: always()
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+        run: |
+          rm -rf state && mkdir -p state data
+          if [[ -n "$STATE_KEY" ]]; then
+            tar -czf - data | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+              -pass env:STATE_KEY -out state/state.tar.gz.enc
+          else
+            echo "::warning::STATE_KEY is not set, so Garmin tokens are not cached and each run signs in again."
+            tar -czf state/state.tar.gz --exclude='data/garmin_tokens' data
+          fi
+
       - name: Save sync state
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: data/
-          key: scalesync-state-${{ github.run_id }}
+          path: state/
+          key: scalesync-state-v2-${{ github.run_id }}
 
   # GitHub disables scheduled workflows in public repos after 60 days with no
   # commits. Re-enabling the workflow through the API on every run resets that
